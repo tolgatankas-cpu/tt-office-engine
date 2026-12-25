@@ -1,0 +1,85 @@
+name: Office doğruluk regresyonu
+# Derleme yapmaz: yayımlanmış Writer, Calc ve Impress motorlarını (sürüm etiketleri aşağıda) indirir, SHA-256 ile
+# doğrular ve regresyon/run.mjs ile Word, Excel ve PowerPoint belgelerini kayıp ve sayfa sayısı için denetler. Yalnız açık depoda ve depo sahibinin kendi dallarından
+# açılan PR'larda ya da elle çalışır; standart (ücretsiz) makine kullanır.
+on:
+  workflow_dispatch:
+    inputs:
+      writer:
+        description: 'Writer motoru sürüm etiketi'
+        required: true
+        type: string
+        default: lab-writer-oz-1
+      calc:
+        description: 'Calc motoru sürüm etiketi'
+        required: true
+        type: string
+        default: lab-calc-oz-1
+      impress:
+        description: 'Impress motoru sürüm etiketi'
+        required: true
+        type: string
+        default: lab-impress-os-1
+  pull_request:
+    paths:
+      - 'regresyon/**'
+      - '.github/workflows/regresyon.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: regresyon-${{ github.head_ref || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  office:
+    if: ${{ github.event.repository.private == false && github.actor == github.repository_owner &&
+      (github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      WRITER: ${{ inputs.writer || 'lab-writer-oz-1' }}
+      CALC: ${{ inputs.calc || 'lab-calc-oz-1' }}
+      IMPRESS: ${{ inputs.impress || 'lab-impress-os-1' }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Motoru indir ve doğrula
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for m in writer calc impress; do
+            case $m in writer) tag=$WRITER;; calc) tag=$CALC;; impress) tag=$IMPRESS;; esac
+            gh release download "$tag" -R "$GITHUB_REPOSITORY" -D "motor-$m"
+            (cd "motor-$m" && sha256sum -c SHA256SUMS)
+          done
+      - name: Araçları kur
+        run: |
+          sudo apt-get install -yq --no-install-recommends poppler-utils
+          (cd test && npm install --no-audit --no-fund --omit=optional)
+      - name: Regresyon testi
+        shell: bash
+        run: |
+          mkdir -p rapor
+          export CHROME=$(command -v google-chrome || command -v chromium)
+          set -o pipefail; rc=0
+          for m in writer calc impress; do
+            node regresyon/run.mjs "motor-$m" "rapor/$m" "$m" | sed "s/durum geçti/durum geçti ($m)/" | tee -a rapor/ozet.txt || rc=1
+          done
+          exit $rc
+      - name: Sonucu not olarak yaz
+        if: ${{ always() }}
+        run: |
+          [ -f rapor/ozet.txt ] || exit 0
+          while IFS= read -r line; do
+            # GitHub bir adımda en çok 10 not gösterir: düşenler ve her modülün özeti yazılır.
+            case "$line" in DÜŞTÜ*) echo "::error title=Regresyon::$line";; *durum\ geçti*) echo "::notice title=Regresyon::$line";; esac
+          done < rapor/ozet.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ always() }}
+        with:
+          name: regresyon-office
+          path: rapor/
+          retention-days: 14
